@@ -1529,11 +1529,14 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && cam.el &
 const CAMERA = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l1.6-2.4h6.8L17 8h3v11H4z"/><circle cx="12" cy="13.2" r="3.6"/></svg>';
 let scanApi = async () => { throw new Error('offline'); }; // the real page sends it to /api/scan
 let shrinkPhoto = (file) => new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(file); });
+// Claude reads the items; when it can't, the backup reader gets the total only, and the server says what stopped Claude
+const WHY = { key:"The receipt reader's Claude key isn't being accepted.", credit:'The Claude account that reads receipts is out of credit or at its spending limit.', busy:'Claude is busy: scan it again in a minute.', unread:"Claude couldn't make out this photo: try a flatter, closer one.", error:'Claude hit a problem reading it.' };
+const whyNot = (r) => r && r.why ? WHY[r.why] || WHY.error : '';
 // after a scan: what was paid, with the before-tax amount one tap away
 function scanLine() {
   const sc = F.scan; if (sc && sc.saved) return ''; if (!sc || !sc.total) return F.scanErr ? `<p class="scanl err">${esc(F.scanErr)}</p>` : '';
   const amt = +F.amt, onPre = sc.pretax && amt === sc.pretax;
-  return `<p class="scanl">${F.taxfree ? '<span class="tfree">Tax-free</span>' : ''}Read ${fmtY(sc.total)} paid${sc.pretax ? ` · <button class="linkb" data-scanamt="${onPre ? sc.total : sc.pretax}">${onPre ? `Use paid ${fmtY(sc.total)}` : `Use before tax ${fmtY(sc.pretax)}`}</button>` : ''}</p>${sc.day && sc.day === F.day ? `<p class="scanl">${sc.day === 'pre' ? 'Filed under Before the trip' : `Filed on ${DAY[sc.day].dow} ${DAY[sc.day].dd}`}, the date on the receipt</p>` : ''}${sc.lines && sc.lines.length > 1 && F.byItem !== itemSig() ? `<div><button class="splitb" data-iopen>${LISTI}Split by item</button></div>` : ''}`;
+  return `<p class="scanl">${F.taxfree ? '<span class="tfree">Tax-free</span>' : ''}Read ${fmtY(sc.total)} paid${sc.pretax ? ` · <button class="linkb" data-scanamt="${onPre ? sc.total : sc.pretax}">${onPre ? `Use paid ${fmtY(sc.total)}` : `Use before tax ${fmtY(sc.pretax)}`}</button>` : ''}</p>${sc.day && sc.day === F.day ? `<p class="scanl">${sc.day === 'pre' ? 'Filed under Before the trip' : `Filed on ${DAY[sc.day].dow} ${DAY[sc.day].dd}`}, the date on the receipt</p>` : ''}${sc.lines && sc.lines.length > 1 && F.byItem !== itemSig() ? `<div><button class="splitb" data-iopen>${LISTI}Split by item</button></div>` : ''}${sc.why ? `<p class="scanl err">Only the total was read, so there are no items to split. ${esc(sc.why)}</p>` : ''}`;
 }
 // the trip day a receipt's printed date falls on: one dated in the weeks before the trip is Before the trip; a date
 // that isn't on the trip at all (misread, or none printed) leaves the day as it was
@@ -1544,8 +1547,9 @@ async function scanReceipt(src) {
   if (F !== id0) return; const old = F.rx; F.receipt = photo; F.rmReceipt = false; F.rx = null;
   let r = null; try { r = await scanApi(photo); } catch { r = null; }
   if (F !== id0) return; F.scanning = false;
-  if (!r || !r.total) { F.scanErr = navigator.onLine === false ? 'No signal: the receipt is attached, type the amount.' : "Couldn't read the total: the receipt is attached, type the amount."; return renderForm(); }
-  F.ccy = 'JPY'; F.fixed = {}; F.amt = String(r.total); F.scan = { total:r.total, pretax:r.pretax || null, shop:r.shop_en || r.shop, lines:Array.isArray(r.lines) ? r.lines.filter((x) => x && x.price > 0) : [] }; F.split = null; F.byItem = null; F.taxfree = !!r.taxfree; F.rx = rxOf(r);
+  if (!r || !r.total) { F.scanErr = navigator.onLine === false ? 'No signal: the receipt is attached, type the amount.' : `Couldn't read the total: the receipt is attached, type the amount. ${whyNot(r)}`.trim(); return renderForm(); }
+  F.ccy = 'JPY'; F.fixed = {}; F.amt = String(r.total); F.scan = { total:r.total, pretax:r.pretax || null, shop:r.shop_en || r.shop, lines:Array.isArray(r.lines) ? r.lines.filter((x) => x && x.price > 0) : [], why:whyNot(r) }; F.split = null; F.byItem = null; F.taxfree = !!r.taxfree;
+  F.rx = r.why ? null : rxOf(r); // a total-only reading isn't kept as the receipt in English, so its button can still read the items later
   const name = scanName(r), was = F.title.trim();
   if (name && (!was || was === F.autoName || shopNamed(was, old))) F.title = F.autoName = name;
   if (r.type && CATS[r.type] && !F.catTouched) { F.cat = r.type; F.catGuess = true; }
@@ -1585,13 +1589,13 @@ async function translateReceipt() {
   const saved = f.rstamp && !f.rmReceipt && !String(f.receipt).startsWith('data:'); // the saved photo, not one just attached (that waits for Save)
   let r = null; try { r = await scanApi(await shrinkPhoto(await (await fetch(f.receipt)).blob())); } catch { r = null; }
   f.rxBusy = false;
-  if (r && r.total) {
+  if (r && r.total && !r.why) {
     const old = f.rx || { shop:r.shop_en || r.shop, jp:r.shop }, name = shopNamed(f.title, old) && scanName(r);
     // the date stays as it was: checking it (and moving the expense to its day) is Settings > Receipt dates
     const d0 = f.rx && f.rx.date; f.rx = rxOf(r); if (d0) f.rx.date = d0; else delete f.rx.date; if (name) f.title = name;
     const x = saved && S.ex.find((e) => e.id === f.id); if (x) saveRx(x, f.rx, name);
   }
-  else f.rxErr = navigator.onLine === false ? 'No signal: try again when there is.' : "Couldn't read this receipt. Try again in a moment.";
+  else f.rxErr = navigator.onLine === false ? 'No signal: try again when there is.' : whyNot(r) ? `Couldn't read the items. ${whyNot(r)}` : "Couldn't read this receipt. Try again in a moment.";
   if (F === f) renderForm();
 }
 // kept on the saved expense straight away (no Save needed), and not counted as an edit: it doesn't show as new to the others

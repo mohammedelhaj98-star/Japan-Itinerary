@@ -23,7 +23,7 @@
 //   GET  /api/shop-photo/:id          → that photo (with the PIN)
 //   POST /api/receipt                 { id, photo:dataURL|null }  (an expense's receipt photo)
 //   GET  /api/receipt/:id             → the receipt photo (with the PIN)
-//   POST /api/scan                    { photo:dataURL, model? }  → what a receipt says: total, shop, date, type (Workers AI)
+//   POST /api/scan                    { photo:dataURL, model? }  → what a receipt says: total, shop, date, type (Claude, or Workers AI when it can't; why = what stopped Claude)
 //   POST /api/fill                    { name, city?, date?, near? }  → a new stop filled in from its name: Japanese name,
 //                                       type, notes, cost, time there, background, and what to search for its place and photo
 //   POST /api/profile                 { id, color?, photo?:dataURL|null, cur?, mode? }  (a person's colour, photo,
@@ -47,7 +47,7 @@
 // the PIN to read too. With no TRIP_PIN set, everything is open.
 //
 import { handlePhotos } from '../../lib/photos.js';
-import { readReceiptClaude, CLAUDE_MODEL } from '../../lib/scan-claude.js';
+import { readReceiptClaude, claudeWhy, CLAUDE_MODEL } from '../../lib/scan-claude.js';
 import { fillStop } from '../../lib/fill-claude.js';
 import { pickShop, sortShop, CATS as SHOP_CAT_KEYS } from '../../lib/shop-claude.js';
 import { autoBackup, backupMoney, backupStatus } from '../../lib/backup.js';
@@ -231,12 +231,17 @@ const SCAN_SCHEMA = { type: 'object', properties: { total: { type: 'number' }, c
   type: { type: 'string', enum: ['food', 'transport', 'tickets', 'shopping', 'hotel', 'other'] }, taxfree: { type: 'boolean' }, items: { type: 'array', items: { type: 'string' } } }, required: ['total', 'cash_given', 'change', 'tax', 'pretax', 'shop', 'shop_en', 'date', 'type', 'taxfree', 'items'] };
 async function scanReceipt(env, photo, model) {
   // Claude reads it when the ANTHROPIC_API_KEY secret is set (it reads each line's price too); Workers AI otherwise,
-  // or if Claude can't answer
-  if (env.ANTHROPIC_API_KEY) {
-    let data = null; const cm = env.SCAN_MODEL || CLAUDE_MODEL;
-    try { data = await readReceiptClaude(env.ANTHROPIC_API_KEY, photo, { model: cm }); } catch { data = null; }
-    if (data && data.total) return tidyScan(data, cm);
-  }
+  // or if Claude can't answer. Workers AI reads only the total, not the lines, so the answer then says why Claude
+  // couldn't (claudeWhy, or 'unread' when it answered but not with a receipt) and the phone tells the person.
+  if (!env.ANTHROPIC_API_KEY) return scanBackup(env, photo, model);
+  let data = null, why = 'unread'; const cm = env.SCAN_MODEL || CLAUDE_MODEL;
+  try { data = await readReceiptClaude(env.ANTHROPIC_API_KEY, photo, { model: cm }); }
+  catch (err) { why = claudeWhy(err); console.error('receipt reader:', why, String(err && err.message || err)); }
+  if (data && data.total) return tidyScan(data, cm);
+  try { return { ...(await scanBackup(env, photo, model)), why }; }
+  catch (err) { console.error('backup receipt reader:', String(err && err.message || err)); return { error: 'unreadable', why }; }
+}
+async function scanBackup(env, photo, model) {
   if (!env.AI) return { error: 'AI is not set up on this site' };
   const m = SCAN_MODELS.includes(model) ? model : SCAN_MODELS[0];
   let out;

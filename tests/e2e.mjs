@@ -86,7 +86,10 @@ const exMap = () => JSON.parse(store.get('expenses') || '{}'); const exN = () =>
 const browser = await chromium.launch({ ...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {}), args: ['--no-sandbox'] });
 const SH = REPO + '/tests/shots/'; fs.mkdirSync(SH, { recursive: true });
 let pass = 0, fail = 0; const ok = (name, c, info = '') => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', name, info); };
-const phone = async (time) => { const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: 'block' }); const page = await ctx.newPage(); if (time) await page.clock.install({ time: new Date(time) }); const errs = []; page.on('pageerror', (e) => errs.push(e.message)); return { ctx, page, errs }; };
+// Phones run on a day of the trip unless a check sets its own time: on the real date the trip is over, and the plan, the
+// shopping list's route and "today" all change.
+const TRIP_NOW = '2026-10-21T03:00:00Z';
+const phone = async (time = TRIP_NOW) => { const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: 'block' }); const page = await ctx.newPage(); await page.clock.install({ time: new Date(time) }); const errs = []; page.on('pageerror', (e) => errs.push(e.message)); return { ctx, page, errs }; };
 const enterPin = async (pg, pin = PIN) => { await pg.waitForSelector('#s-pin.on', { timeout: 5000 }); for (const d of pin) { await pg.tap(`[data-k="${d}"]`); await pg.waitForTimeout(60); } };
 const openPass = (page) => page.evaluate(() => { const o = document.querySelector('.pass.open'); return o ? o.dataset.id : null; });
 const pileOrder = (page) => page.evaluate(() => [...document.querySelectorAll('.pass:not(.open)')].map((el) => [el.dataset.id, new DOMMatrix(getComputedStyle(el).transform).m42]).sort((a, b) => a[1] - b[1]).map((x) => x[0]));
@@ -129,6 +132,14 @@ const pileOrder = (page) => page.evaluate(() => [...document.querySelectorAll('.
     globalThis.fetch = answer(500, 'down');
     const r2 = await (await onRequest({ request: new Request(B + '/api/scan', { method: 'POST', headers: { 'content-type': 'application/json', 'x-trip-pin': PIN }, body: JSON.stringify({ photo }) }), env: { TRIP_KV: KV, TRIP_PIN: PIN, AI: FAKE_AI, ANTHROPIC_API_KEY: 'k' } })).json();
     ok('/api/scan falls back to Workers AI when Claude is down', r2.total === 2380 && r2.model !== CLAUDE_MODEL, JSON.stringify(r2).slice(0, 120));
+    // the phone is told what stopped Claude, whether or not the backup reader got a total
+    const why = async (status, error, AI = FAKE_AI) => { globalThis.fetch = answer(status, typeof error === 'string' ? error : { type: 'error', error }); return (await onRequest({ request: new Request(B + '/api/scan', { method: 'POST', headers: { 'content-type': 'application/json', 'x-trip-pin': PIN }, body: JSON.stringify({ photo }) }), env: { TRIP_KV: KV, TRIP_PIN: PIN, AI, ANTHROPIC_API_KEY: 'k' } })).json(); };
+    const cerr = console.error; console.error = () => {};
+    const whys = [await why(401, { type: 'authentication_error', message: 'invalid x-api-key' }), await why(400, { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API.' }), await why(429, { type: 'rate_limit_error', message: 'x', details: { error_code: 'enforced_spend_limit_reached' } }), await why(429, { type: 'rate_limit_error', message: 'slow down' }), await why(400, { type: 'invalid_request_error', message: 'bad schema' }), await why(500, 'down')];
+    ok('/api/scan says what stopped Claude, beside the backup reading', whys.map((x) => x.why).join() === 'key,credit,credit,busy,error,busy' && whys.every((x) => x.total === 2380), JSON.stringify(whys.map((x) => x.why)));
+    const dead = await why(401, { type: 'authentication_error', message: 'x' }, { run: async () => { throw new Error('gone'); } }); console.error = cerr;
+    ok('/api/scan still says why when the backup reader fails too', dead.why === 'key' && !dead.total, JSON.stringify(dead));
+    ok('/api/scan gives no reason when Claude read it', !('why' in r), JSON.stringify(r).slice(0, 120));
   } finally { globalThis.fetch = realFetch; }
   // every place on the trip has a story and a "did you know?", short enough for a phone card
   const { PLACES } = await import(REPO + '/data/places.js');
@@ -364,6 +375,15 @@ ok('scan attaches the photo as the receipt', !!(await N.page.$('.rcpt img')));
 await N.page.tap('[data-scanamt]'); await N.page.waitForTimeout(200);
 ok('one tap swaps to the amount before tax', (await N.page.inputValue('#famt')) === '2164');
 await N.page.tap('[data-fcancel]'); await N.page.waitForTimeout(400);
+// Claude can't answer: the total still fills in, the form says why there are no items, and no total-only reading is kept
+for (const [label, said, want] of [['backup total', { total: 2380, shop: 'X', lines: [], why: 'credit' }, /Read ¥2,380 paid.*Only the total was read.*out of credit/s], ['no reading', { error: 'unreadable', why: 'key' }, /Couldn't read the total.*key isn't being accepted/s]]) {
+  const p = N.page, stub = (rt) => rt.fulfill({ json: said }); await p.route('**/api/scan', stub);
+  await p.tap('#addfab'); await p.waitForTimeout(400); await p.setInputFiles('#fscan', REPO + '/img/places/nakano-broadway.webp'); await p.waitForTimeout(1200);
+  const t = (await p.$$eval('#fpage .scanl', (e) => e.map((x) => x.textContent))).join(' ');
+  ok(`scan without Claude (${label}): the form says why`, want.test(t) && !(await p.$('[data-iopen]')) && !(await p.$('#fpage .rxen')) && !!(await p.$('.rcpt img')), t);
+  await p.screenshot({ path: SH + `scan-why-${said.why}.png` });
+  await p.tap('[data-fcancel]'); await p.waitForTimeout(400); await p.unroute('**/api/scan', stub);
+}
 // split a receipt by item: tap whose each line is, the rest is shared, tax spread in proportion, whole yen, the payer takes the leftover
 {
   const p = N.page, vals = () => p.$$eval('.wamt', (els) => els.map((e) => e.value).join(','));
@@ -531,7 +551,7 @@ await N.page.tap('[data-fcancel]'); await N.page.waitForTimeout(400);
   const post = (id, x) => p.evaluate(async ([id, x]) => { await fetch('/api/expenses', { method: 'POST', headers: { 'content-type': 'application/json', 'x-trip-pin': localStorage.getItem('trips.pin') }, body: JSON.stringify({ id, value: x }) }); }, [id, x]);
   await post(stId, { ...exMap()[stId], day: 'd15' }); await post(oldId, { ...exMap()[oldId], day: 'd15', cat: 'hotel' });
   // and one whose photo never reached the server (saved two hours ago, nothing stored under it)
-  await post('xlostrc1', { title: 'Lost photo test', yen: 500, payer: 'naf', with: 'card', cat: 'food', day: 'd15', shares: { naf: 500 }, owes: {}, receipt: Date.now() - 2 * 3600e3, by: 'naf' });
+  await post('xlostrc1', { title: 'Lost photo test', yen: 500, payer: 'naf', with: 'card', cat: 'food', day: 'd15', shares: { naf: 500 }, owes: {}, receipt: Date.parse(TRIP_NOW) - 2 * 3600e3, by: 'naf' });
   ok('Read all leaves the receipt date unchecked', !exMap()[stId].rx.date && !exMap()[oldId].rx.date, JSON.stringify(exMap()[stId].rx).slice(0, 80));
   await p.route('**/api/scan', (r) => r.fulfill({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ total: 980, shop: 'MKタクシー', shop_en: 'MK Taxi', title: 'Taxi', date: '2026-10-22', lines: [] }) }));
   // the Money page points to it, and its link starts the check
