@@ -86,7 +86,10 @@ const exMap = () => JSON.parse(store.get('expenses') || '{}'); const exN = () =>
 const browser = await chromium.launch({ ...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {}), args: ['--no-sandbox'] });
 const SH = REPO + '/tests/shots/'; fs.mkdirSync(SH, { recursive: true });
 let pass = 0, fail = 0; const ok = (name, c, info = '') => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', name, info); };
-const phone = async (time) => { const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: 'block' }); const page = await ctx.newPage(); if (time) await page.clock.install({ time: new Date(time) }); const errs = []; page.on('pageerror', (e) => errs.push(e.message)); return { ctx, page, errs }; };
+// Phones run on a day of the trip unless a check sets its own time: on the real date the trip is over, and the plan, the
+// shopping list's route and "today" all change.
+const TRIP_NOW = '2026-10-21T03:00:00Z';
+const phone = async (time = TRIP_NOW) => { const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: 'block' }); const page = await ctx.newPage(); await page.clock.install({ time: new Date(time) }); const errs = []; page.on('pageerror', (e) => errs.push(e.message)); return { ctx, page, errs }; };
 const enterPin = async (pg, pin = PIN) => { await pg.waitForSelector('#s-pin.on', { timeout: 5000 }); for (const d of pin) { await pg.tap(`[data-k="${d}"]`); await pg.waitForTimeout(60); } };
 const openPass = (page) => page.evaluate(() => { const o = document.querySelector('.pass.open'); return o ? o.dataset.id : null; });
 const pileOrder = (page) => page.evaluate(() => [...document.querySelectorAll('.pass:not(.open)')].map((el) => [el.dataset.id, new DOMMatrix(getComputedStyle(el).transform).m42]).sort((a, b) => a[1] - b[1]).map((x) => x[0]));
@@ -548,7 +551,7 @@ for (const [label, said, want] of [['backup total', { total: 2380, shop: 'X', li
   const post = (id, x) => p.evaluate(async ([id, x]) => { await fetch('/api/expenses', { method: 'POST', headers: { 'content-type': 'application/json', 'x-trip-pin': localStorage.getItem('trips.pin') }, body: JSON.stringify({ id, value: x }) }); }, [id, x]);
   await post(stId, { ...exMap()[stId], day: 'd15' }); await post(oldId, { ...exMap()[oldId], day: 'd15', cat: 'hotel' });
   // and one whose photo never reached the server (saved two hours ago, nothing stored under it)
-  await post('xlostrc1', { title: 'Lost photo test', yen: 500, payer: 'naf', with: 'card', cat: 'food', day: 'd15', shares: { naf: 500 }, owes: {}, receipt: Date.now() - 2 * 3600e3, by: 'naf' });
+  await post('xlostrc1', { title: 'Lost photo test', yen: 500, payer: 'naf', with: 'card', cat: 'food', day: 'd15', shares: { naf: 500 }, owes: {}, receipt: Date.parse(TRIP_NOW) - 2 * 3600e3, by: 'naf' });
   ok('Read all leaves the receipt date unchecked', !exMap()[stId].rx.date && !exMap()[oldId].rx.date, JSON.stringify(exMap()[stId].rx).slice(0, 80));
   await p.route('**/api/scan', (r) => r.fulfill({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ total: 980, shop: 'MKタクシー', shop_en: 'MK Taxi', title: 'Taxi', date: '2026-10-22', lines: [] }) }));
   // the Money page points to it, and its link starts the check
