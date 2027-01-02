@@ -6,7 +6,7 @@
     "test": "node tests/e2e.mjs",
     "deploy": "bash scripts/deploy.sh",
     "test:tour": "node tests/tour.mjs",
-    "test:photos": "node tests/photos.mjs"
+    "test:photos": "node tests/faces-box.mjs && node tests/photos.mjs"
   },
   "devDependencies": {
     "playwright": "1.64.0"

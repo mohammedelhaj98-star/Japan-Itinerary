@@ -98,14 +98,14 @@ const PARTS = REPO + '/workers/faces/server/parts/models/', PY = process.env.FAC
 const canFaces = fs.existsSync(PARTS + 'w600k_r50.onnx') && (() => { try { execSync(`${PY} -c "import onnxruntime, cv2, PIL"`, { stdio: 'ignore' }); return true; } catch { return false; } })();
 if (canFaces) {
   const { spawn } = await import('child_process');
-  faceBox = spawn(PY, [REPO + '/workers/faces/server/main.py', '8797'], { env: { ...process.env, MODELS: PARTS }, stdio: 'ignore' });
+  faceBox = spawn(PY, [REPO + '/workers/faces/server/main.py', '8794'], { env: { ...process.env, MODELS: PARTS }, stdio: 'ignore' });
   process.on('exit', () => faceBox.kill());
-  for (let t = 0; t < 60 && !(await fetch('http://localhost:8797/').then((r) => r.ok, () => false)); t++) await new Promise((r) => setTimeout(r, 500));
+  for (let t = 0; t < 60 && !(await fetch('http://localhost:8794/').then((r) => r.ok, () => false)); t++) await new Promise((r) => setTimeout(r, 500));
 }
-const looksKept = new Map(); let lookCalls = 0;
+const looksKept = new Map(); let lookCalls = 0, boxRests = false;
 const FACES = { async fetch(u, init) {
   const p = new URL(u).pathname, j = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { 'content-type': 'application/json' } });
-  if (p === '/look') { lookCalls++; return canFaces ? fetch('http://localhost:8797/look' + new URL(u).search, { method: 'POST', body: init.body }) : j({ f: [], b: [] }); }
+  if (p === '/look') { lookCalls++; if (boxRests) return j({ error: 'the face box is resting' }, 503); return canFaces ? fetch('http://localhost:8794/look' + new URL(u).search, { method: 'POST', body: init.body }) : j({ f: [], b: [] }); }
   const b = JSON.parse(init.body);
   if (p === '/get') return j({ looks: Object.fromEntries(b.keys.filter((k) => looksKept.has(k)).map((k) => [k, looksKept.get(k)])) });
   if (p === '/missing') return j({ keys: b.keys.filter((k) => !looksKept.has(k)) });
@@ -714,6 +714,17 @@ let M = null;
   ok('sweep: needs the faces server\'s key', (await sweep('nope')).status === 403);
   let sw = null; for (let t = 0; t < 10 && !(sw && sw.left === 0); t++) sw = await (await sweep('faces-key')).json();
   ok('sweep: in a few goes, every photo has been looked at', sw && sw.left === 0 && looksKept.size > 0, JSON.stringify(sw));
+
+  // the box can't start, or is resting: the sweep and the phones don't keep asking it, and what's known still comes
+  const keptAll = [...looksKept]; looksKept.clear(); keptAll.slice(0, 1).forEach(([k, v]) => looksKept.set(k, v)); boxRests = true; lookCalls = 0;
+  sw = await (await sweep('faces-key')).json();
+  ok('sweep: a box that\'s resting is asked at most twice, not for every photo', keptAll.length > 3 && lookCalls <= 2 && sw.looked === 0 && sw.left > 2, JSON.stringify({ lookCalls, ...sw }));
+  const ask = async () => (await api('/looks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-trip-pin': '6666' }, body: JSON.stringify({ trip: 'japan', items: keptAll.map(([k]) => ({ id: k.split('@')[0], rot: +k.split('@')[1] || 0 })) }) })).json();
+  const known = await ask();
+  ok('looks: while it rests, a phone still gets the photos looked at before', Object.keys(known.looks || {}).length === 1 && known.later.length === keptAll.length - 1, JSON.stringify(known).slice(0, 120));
+  boxRests = false; sw = null; for (let t = 0; t < 10 && !(sw && sw.left === 0); t++) sw = await (await sweep('faces-key')).json();
+  ok('sweep: once it\'s back, the ones that waited are looked at', sw && sw.left === 0 && keptAll.every(([k]) => looksKept.has(k)), JSON.stringify(sw));
+  looksKept.clear(); keptAll.forEach(([k, v]) => looksKept.set(k, v));
 
   // real faces: the group photo on the trips page, cut up so each of the four has a photo of their own (it isn't in the
   // repo: the copy the deploy fetched, or the live one)
