@@ -204,6 +204,11 @@ No phone downloads a model. Put live with `bash scripts/deploy-faces.sh` (Docker
 and Containers: Edit), and the same `FACES_KEY` secret on the Worker and the Pages project (see the script).
 `npm run test:photos` uses the real models when `workers/faces/fetch-parts.sh` has fetched them and `FACES_PY` names a
 Python with onnxruntime, opencv and pillow; without them those checks are skipped.
+The boxes sleep when no photo is waiting. If one can't start (containers need the Workers **paid** plan; on the free one
+Cloudflare refuses, "Account resource limit exceeded") or doesn't answer, it's left alone for 5 minutes, then 10, 20… up to
+6 hours, so a waiting photo can't keep it awake and use up the account's daily Durable Object time. New photos then wait
+untagged, and are looked at by themselves once it can start. `node tests/faces-box.mjs` checks this on a pretend day.
+
 ### Money backups
 
 The money is backed up into the same Drive, in `Our Trips / Japan 2026 backups` (`lib/backup.js`): each Japan day

@@ -8,32 +8,52 @@
 //   POST /missing { keys }                    → { keys }  the ones not looked at yet
 // A key is a photo id, or id@90 for a photo someone turned. Every minute it asks the site to look at a few photos no one
 // has looked at yet (POST /api/photos/sweep with FACES_KEY, a secret both sides have), so the older ones get done too.
+// A box that can't start, or doesn't answer, is left alone for a while (REST), longer each time: trying again every minute
+// kept both awake all day and used up the account's Durable Object time, for everything on it.
 // Deploy with scripts/deploy-faces.sh.
 import { DurableObject } from 'cloudflare:workers';
 
 // One box: its container is started when a photo comes, and stopped after 5 quiet minutes (a stopped box costs nothing;
 // starting takes a few seconds, the models load in about two)
 const QUIET = 5 * 60e3;
+// After a failure: 5 minutes' rest, then 10, 20… up to 6 hours. One photo looked at, and it's back to normal
+const REST = (n) => Math.min(5 * 60e3 * 2 ** (n - 1), 6 * 3600e3);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 export class FaceBox extends DurableObject {
   async fetch(req) {
     const c = this.ctx.container, u = new URL(req.url), body = req.method === 'POST' ? await req.arrayBuffer() : undefined;
+    const rest = await this.ctx.storage.get('rest');
+    if (rest && Date.now() < rest.until) return Response.json({ error: 'the face box is resting', until: rest.until }, { status: 503 });
     await this.ctx.storage.setAlarm(Date.now() + QUIET);
-    const port = () => c.getTcpPort(8080);
+    const port = () => c.getTcpPort(8080); this.refused = false;
     for (let i = 0; i < 40; i++) { // (about a minute: the box starts, then its models load)
       if (i === 1 && this.gone === undefined) this.gone = true; // (a box from before this object woke, not answering: start it again)
       if (!c.running || this.gone) { // (a box that stopped can still say it's running: monitor() tells)
         if (c.running) await Promise.race([c.destroy().catch(() => {}), wait(5000)]);
         try { c.start({ image: c.images.box, instance: 'standard-1', enableInternet: false }); } catch (e) { console.log('the face box would not start', String(e)); await wait(1500); continue; }
-        this.gone = false;
-        c.monitor().catch((e) => console.log('the face box stopped', String(e))).finally(() => { this.gone = true; });
+        this.gone = false; this.refused = false;
+        c.monitor().catch((e) => { console.log('the face box stopped', String(e)); this.refused = /limit exceeded/i.test(String(e)); }).finally(() => { this.gone = true; });
       }
       try { if ((await port().fetch('http://box/', { signal: AbortSignal.timeout(4000) })).ok) break; } catch {} // (not up yet)
-      if (i === 39) { console.log('the face box did not start'); return Response.json({ error: 'the face box did not start' }, { status: 503 }); }
+      if (i === 39) return this.failed('the face box did not start');
       await wait(1500);
+      if (this.refused) return this.failed('Cloudflare would not start the face box'); // (the plan doesn't allow it: asking again now won't help)
     }
-    try { return await port().fetch('http://box' + u.pathname + u.search, { method: req.method, body, signal: AbortSignal.timeout(60e3) }); }
-    catch (e) { console.log('the face box did not answer', String(e)); return Response.json({ error: 'the face box did not answer' }, { status: 503 }); }
+    try {
+      const r = await port().fetch('http://box' + u.pathname + u.search, { method: req.method, body, signal: AbortSignal.timeout(60e3) });
+      if (rest) await this.ctx.storage.delete('rest');
+      return r;
+    } catch (e) { return this.failed('the face box did not answer', e); }
+  }
+  // stop the box and its alarm, so this object can sleep, and leave it alone for a while
+  async failed(error, e = '') {
+    const c = this.ctx.container, was = await this.ctx.storage.get('rest');
+    const n = was && Date.now() < was.until ? was.n : ((was && was.n) || 0) + 1; // (two photos failing together count once)
+    console.log(error, String(e), `(${n} in a row)`);
+    await this.ctx.storage.put('rest', { n, until: Date.now() + REST(n) });
+    if (c.running) await Promise.race([c.destroy().catch(() => {}), wait(5000)]);
+    await this.ctx.storage.deleteAlarm();
+    return Response.json({ error }, { status: 503 });
   }
   async alarm() { if (this.ctx.container.running) await this.ctx.container.destroy(); }
 }
